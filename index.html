@@ -267,7 +267,10 @@
                     handleNavigation(page);
                     break;
                 case 'REQUEST_DATA_REFRESH':
-                    handleDataRefresh();
+                    // Reply only to the iframe that requested a refresh. Broadcasting here
+                    // made every dashboard page process the same dataset a second time when
+                    // Chart Analysis requested its initial data shortly after loading.
+                    handleDataRefresh(event.source);
                     break;
                 case 'LOAD_SAMPLE_DATA':
                     broadcastMessage({ type: 'LOAD_SAMPLE_DATA' });
@@ -338,10 +341,27 @@
             currentPage = page;
         }
 
-        function handleDataRefresh() {
-            if (currentTradesData) {
-                broadcastMessage({ type: 'TRADES_DATA', data: currentTradesData });
+        function handleDataRefresh(requestingWindow = null) {
+            if (!currentTradesData) return;
+
+            const message = { type: 'TRADES_DATA', data: currentTradesData };
+            const knownFrames = [
+                dashboardFrame.contentWindow,
+                strategyFrame.contentWindow,
+                drawdownFrame.contentWindow,
+                reportFrame.contentWindow,
+                chartAnalysisFrame.contentWindow,
+                sidebar.contentWindow
+            ];
+
+            // A page requesting its own refresh should not cause every iframe to reload.
+            if (requestingWindow && knownFrames.includes(requestingWindow)) {
+                requestingWindow.postMessage(message, '*');
+                return;
             }
+
+            // Keep the old broadcast behavior as a safe fallback for internal callers.
+            broadcastMessage(message);
         }
 
         function handleClearData() {
@@ -357,6 +377,16 @@
             chartAnalysisFrame.contentWindow.postMessage(message, '*');
             sidebar.contentWindow.postMessage(message, '*');
         }
+
+        // If data is loaded before an iframe finishes opening, replay the latest data
+        // as soon as that page is ready so every dashboard page receives it.
+        [dashboardFrame, strategyFrame, drawdownFrame, reportFrame, chartAnalysisFrame].forEach(frame => {
+            frame.addEventListener('load', () => {
+                if (currentTradesData) {
+                    frame.contentWindow.postMessage({ type: 'TRADES_DATA', data: currentTradesData }, '*');
+                }
+            });
+        });
 
         // Show toast notification at bottom center of screen
         function showMainToast(message, success = true) {
@@ -529,6 +559,37 @@
             return true;
         }
 
+        // Try the remembered folder automatically when the dashboard opens.
+        // IMPORTANT: startup code can only use the handle silently when read permission
+        // is already granted. Browsers require a user gesture to re-request permission.
+        async function tryAutoLoadSavedFolder(savedHandle = null) {
+            if (!('showDirectoryPicker' in window)) return false;
+
+            const directoryHandle = savedHandle || await getSavedPnlFolderHandle();
+            if (!directoryHandle) return false;
+
+            try {
+                const permitted = await hasFolderReadPermission(directoryHandle, false);
+                if (!permitted) {
+                    console.log('Saved folder found, but browser permission must be renewed by a user click.');
+                    return false;
+                }
+
+                showMainLoading('Loading saved folder...');
+                const loaded = await loadPnlSummaryFromDirectory(directoryHandle);
+                if (loaded) {
+                    console.log('✅ Automatically loaded data from remembered folder');
+                    return true;
+                }
+            } catch (err) {
+                console.warn('Automatic saved-folder load failed:', err);
+            } finally {
+                hideMainLoading();
+            }
+
+            return false;
+        }
+
         // Open/reuse the folder from the TOP-LEVEL page. A previously selected folder is
         // reused first; otherwise the browser folder picker is shown and the handle is saved.
         async function openPnlFolderPicker(forceNewFolder = false) {
@@ -690,7 +751,7 @@
             const url = getDriveUrl();
             if (!url) {
                 console.log('No Drive URL configured');
-                return;
+                return false;
             }
 
             const maxRetries = 2;
@@ -729,7 +790,7 @@
 
                     showMainToast('✅ Data updated');
                     hideMainLoading();
-                    return;
+                    return true;
 
                 } catch (err) {
                     lastError = err;
@@ -745,6 +806,7 @@
             // After all retries failed
             hideMainLoading();
             showMainToast('❌ Update failed: ' + (lastError?.message || ''), false);
+            return false;
         }
 
         // Process Excel workbook
@@ -926,9 +988,71 @@
             });
         }
 
-        // Initialize: Try to load from Google Drive on startup
-        (function init() {
-            loadFromGoogleDrive();
+        // Restore the most recently processed trades from browser storage.
+        // This keeps the dashboard populated even when the browser requires the user
+        // to re-authorize access to the remembered local folder after a restart.
+        async function loadSavedTradesData() {
+            try {
+                let trades = null;
+
+                if (localStorage.getItem('useIndexedDB') === 'true') {
+                    const db = await openDB();
+                    trades = await new Promise((resolve, reject) => {
+                        const tx = db.transaction(['trades'], 'readonly');
+                        const req = tx.objectStore('trades').get('tradesData');
+                        req.onsuccess = () => resolve(req.result?.data || null);
+                        req.onerror = () => reject(req.error);
+                    });
+                    db.close();
+                } else {
+                    const json = localStorage.getItem('uploadedTradesData');
+                    if (json) trades = JSON.parse(json);
+                }
+
+                if (Array.isArray(trades) && trades.length > 0) {
+                    currentTradesData = trades;
+                    broadcastMessage({ type: 'TRADES_DATA', data: trades });
+                    console.log(`✅ Restored ${trades.length} saved trades from browser storage`);
+                    return true;
+                }
+            } catch (err) {
+                console.warn('Could not restore saved dashboard data:', err);
+            }
+
+            return false;
+        }
+
+        // Initialize automatically from the last saved location/data.
+        // Priority:
+        // 1) Remembered local folder (fresh Excel data, if permission is still granted)
+        // 2) If a folder is remembered but permission needs renewal, show cached data now
+        // 3) Saved Google Drive link
+        // 4) Last processed browser-cached data
+        (async function init() {
+            try {
+                const savedFolderHandle = await getSavedPnlFolderHandle();
+
+                if (savedFolderHandle) {
+                    const folderLoaded = await tryAutoLoadSavedFolder(savedFolderHandle);
+                    if (folderLoaded) return;
+
+                    const cachedLoaded = await loadSavedTradesData();
+                    if (cachedLoaded) {
+                        showMainToast('📁 Saved data loaded — click Import Folder once if folder permission needs renewal');
+                        return;
+                    }
+                }
+
+                if (getDriveUrl()) {
+                    const driveLoaded = await loadFromGoogleDrive();
+                    if (driveLoaded) return;
+                }
+
+                await loadSavedTradesData();
+            } catch (err) {
+                console.warn('Automatic startup load failed:', err);
+                await loadSavedTradesData();
+            }
         })();
     </script>
 </body>
