@@ -898,8 +898,8 @@
                         unpnl: parseFloat(row[stratCols.unpnl[s]]) || 0,
                         margin: parseFloat(row[stratCols.margin[s]]) || 0,
                         lot: parseFloat(row[stratCols.lot[s]]) || 0,
-                        entime: row[stratCols.entime[s]] || '',
-                        extime: row[stratCols.extime[s]] || '',
+                        entime: row[stratCols.entime[s]] ?? '',
+                        extime: row[stratCols.extime[s]] ?? '',
                         pnl: trade.strategyPnls[s],
                         dpnl
                     };
